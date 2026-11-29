@@ -185,7 +185,7 @@ jobs:
           echo "=== Parent workspace ==="
           ls -la "$parent_dir"
 
-          echo "=== meta-qcom/ci ==="
+          echo "=== meta-qcom/ci ======="
           ls -la "$meta_qcom_dir/ci" || true
 
       - name: Pull Docker image
