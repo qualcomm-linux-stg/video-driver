@@ -28,12 +28,6 @@ on:
         type: string
         required: true
 
-      status_context:
-        description: Context of the commit status
-        type: string
-        required: false
-        default: LAVA tests
-
     secrets:
       LAVA_OSS_TOKEN:
         description: LAVA authentication token
@@ -48,31 +42,8 @@ permissions:
   contents: read
 
 jobs:
-  report_pending:
-    name: Report tests as pending
-    runs-on: ubuntu-latest
-    permissions:
-      statuses: write
-    steps:
-      - name: Post pending status on the commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ inputs.commit_sha }}
-          REPO: ${{ inputs.build_repository }}
-          CONTEXT: ${{ inputs.status_context }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-
-          gh api "repos/${REPO}/statuses/${SHA}" \
-            -f state=pending \
-            -f context="${CONTEXT}" \
-            -f description="Tests are running" \
-            -f target_url="${RUN_URL}"
-
   test:
     name: LAVA test - ${{ matrix.build_matrix.machine }}
-    needs: report_pending
 
     runs-on:
       group: GHA-video-Stg-SelfHosted-RG
@@ -439,6 +410,7 @@ jobs:
 
           echo "LAVA job submitted: https://lava-oss.qualcomm.com/scheduler/job/$job_id"
 
+      
       - name: Poll LAVA job and validate all testcases
         if: ${{ success() && matrix.build_matrix.lavaname != '' }}
         shell: bash
@@ -747,7 +719,6 @@ jobs:
           {
             echo "### LAVA Job Summary"
             echo
-
             echo "- Machine: \`$MACHINE\`"
 
             if [ -n "$job_url" ]; then
@@ -757,96 +728,3 @@ jobs:
               echo "- Job ID: \`$job_id\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-
-  report_result:
-    name: Report tests result
-    needs: [report_pending, test]
-    if: ${{ always() && needs.report_pending.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-      statuses: write
-    steps:
-      - name: Download LAVA logs of all machines
-        uses: actions/download-artifact@v4
-        with:
-          pattern: lava-results-*
-          path: lava-results
-        continue-on-error: true
-
-      - name: Publish report and capture publishing log
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ inputs.commit_sha }}
-          REPO: ${{ inputs.build_repository }}
-          CONTEXT: ${{ inputs.status_context }}
-          RESULT: ${{ needs.test.result }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-
-          publish_log="report-publish.log"
-
-          {
-            echo "=== Report publishing log ($(date -u '+%Y-%m-%dT%H:%M:%SZ')) ==="
-            echo "Repository : $REPO"
-            echo "Commit SHA : $SHA"
-            echo "Context    : $CONTEXT"
-            echo "Result     : $RESULT"
-            echo "Run URL    : $RUN_URL"
-            echo
-            echo "=== Per-machine testcase results ==="
-            shopt -s nullglob
-            for f in lava-results/*/lava-testcase-results-*.txt; do
-              echo "--- $f"
-              cat "$f"
-            done
-            echo
-            echo "=== Per-machine LAVA status (last 20 lines) ==="
-            for f in lava-results/*/lava-status-*.txt; do
-              echo "--- $f"
-              tail -n 20 "$f"
-            done
-          } 2>&1 | tee "$publish_log"
-
-          if [ "$RESULT" = "success" ]; then
-            STATE=success
-          else
-            STATE=failure
-          fi
-
-          set +e
-          {
-            echo
-            echo "=== Posting commit status: $STATE ==="
-            gh api "repos/${REPO}/statuses/${SHA}" \
-              -f state="${STATE}" \
-              -f context="${CONTEXT}" \
-              -f description="Tests finished: ${STATE}" \
-              -f target_url="${RUN_URL}"
-          } 2>&1 | tee -a "$publish_log"
-          post_rc="${PIPESTATUS[0]}"
-          set -e
-
-          {
-            echo "### Report publishing log"
-            echo
-            echo '```'
-            tail -n 200 "$publish_log"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          if [ "$post_rc" -ne 0 ]; then
-            echo "::error::Failed to post final commit status"
-            exit "$post_rc"
-          fi
-
-      - name: Upload report publishing log
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: report-publish-log
-          path: report-publish.log
-          if-no-files-found: ignore
-          retention-days: 7
