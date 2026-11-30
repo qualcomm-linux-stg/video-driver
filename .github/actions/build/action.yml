@@ -33,6 +33,11 @@ inputs:
     required: false
     default: ""
 
+  cache_mount_readonly:
+    description: Mount cache as read-only (true/false). Only applicable when cache_mount is set.
+    required: false
+    default: "false"
+
 runs:
   using: composite
   steps:
@@ -137,6 +142,7 @@ runs:
         BUILD_COMMAND: ${{ inputs.build_command }}
         EXTRA_PACKAGES: ${{ inputs.extra_packages }}
         CACHE_MOUNT: ${{ inputs.cache_mount }}
+        CACHE_MOUNT_READONLY: ${{ inputs.cache_mount_readonly }}
       run: |
         set -euo pipefail
 
@@ -178,7 +184,14 @@ runs:
             echo "::error::Cache mount path does not exist on runner: $CACHE_MOUNT"
             exit 1
           fi
-          CACHE_ARGS=(-v "${CACHE_MOUNT}:${CACHE_MOUNT}" -e "CACHE_MOUNT=${CACHE_MOUNT}")
+          MOUNT_MODE="${CACHE_MOUNT}:${CACHE_MOUNT}"
+          if [ "${CACHE_MOUNT_READONLY:-false}" = "true" ]; then
+            MOUNT_MODE="${MOUNT_MODE}:ro"
+            echo "Cache mount mode: read-only"
+          else
+            echo "Cache mount mode: read-write"
+          fi
+          CACHE_ARGS=(-v "$MOUNT_MODE" -e "CACHE_MOUNT=${CACHE_MOUNT}")
         fi
 
         echo "Machine:        $MACHINE"
@@ -188,6 +201,7 @@ runs:
         echo "Workspace root: $WORKSPACE_ROOT"
         echo "Repo name:      $REPO_NAME"
         echo "Cache mount:    ${CACHE_MOUNT:-<none>}"
+        echo "Cache readonly: ${CACHE_MOUNT_READONLY:-false}"
 
         if [ -n "${EXTRA_PACKAGES:-}" ]; then
           echo "Extra packages: $EXTRA_PACKAGES"
