@@ -1,7 +1,7 @@
 ---
 name: Auto-Promote Topic PR to qcom-next
 
-run-name: Auto-Promote ${{ github.event.client_payload.branch }} - PR #${{ github.event.client_payload.pr_number }}
+run-name: Auto-Promote ${{ github.event.client_payload.branch }}
 
 on:
   repository_dispatch:
@@ -23,8 +23,47 @@ env:
   KERNEL_TOPICS_REPO: qualcomm-linux/kernel-topics
 
 jobs:
+  find-pr:
+    name: Find Active PR on Branch
+    runs-on: ubuntu-latest
+    outputs:
+      pr_number: ${{ steps.find.outputs.pr_number }}
+      pr_found: ${{ steps.find.outputs.pr_found }}
+    steps:
+      - name: Find open PR for branch
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.PAT || secrets.SPAT || github.token }}
+          BRANCH: ${{ github.event.client_payload.branch }}
+          REPO: ${{ github.event.client_payload.repo || 'qualcomm-linux/kernel-topics' }}
+        run: |
+          set -eo pipefail
+
+          echo "🔍 Searching for active PRs on $BRANCH in $REPO..."
+
+          # Query for open PRs on this branch
+          PR_DATA=$(gh pr list \
+            --repo "$REPO" \
+            --head "$BRANCH" \
+            --state open \
+            --json number,title \
+            --limit 1 2>/dev/null || echo "")
+
+          if [ -z "$PR_DATA" ] || [ "$PR_DATA" = "[]" ]; then
+            echo "⚠️  No open PR found for branch: $BRANCH"
+            echo "pr_number=0" >> $GITHUB_OUTPUT
+            echo "pr_found=false" >> $GITHUB_OUTPUT
+          else
+            PR_NUMBER=$(echo "$PR_DATA" | jq -r '.[0].number')
+            PR_TITLE=$(echo "$PR_DATA" | jq -r '.[0].title')
+            echo "✅ Found active PR #$PR_NUMBER: $PR_TITLE"
+            echo "pr_number=$PR_NUMBER" >> $GITHUB_OUTPUT
+            echo "pr_found=true" >> $GITHUB_OUTPUT
+          fi
+
   detect-topic:
     name: Detect and Validate Topic Branch
+    needs: find-pr
     runs-on: ubuntu-latest
     outputs:
       branch_name: ${{ steps.detect.outputs.branch_name }}
@@ -32,19 +71,25 @@ jobs:
       source_repo: ${{ steps.detect.outputs.source_repo }}
       is_topic: ${{ steps.detect.outputs.is_topic }}
       action: ${{ steps.detect.outputs.action }}
+      pr_found: ${{ needs.find-pr.outputs.pr_found }}
     steps:
-      - name: Extract PR info from dispatch
+      - name: Extract PR info and use found PR
         id: detect
         run: |
           # Extract from repository_dispatch payload
           BRANCH="${{ github.event.client_payload.branch }}"
-          PR_NUMBER="${{ github.event.client_payload.pr_number }}"
           REPO="${{ github.event.client_payload.repo }}"
           ACTION="${{ github.event.action }}"
 
-          # Validate inputs
-          if [ -z "$BRANCH" ] || [ -z "$PR_NUMBER" ]; then
-            echo "❌ Missing required fields: branch=$BRANCH, pr_number=$PR_NUMBER"
+          # Use found PR number, fallback to dispatch payload
+          PR_NUMBER="${{ needs.find-pr.outputs.pr_number }}"
+          if [ "$PR_NUMBER" = "0" ]; then
+            PR_NUMBER="${{ github.event.client_payload.pr_number }}"
+          fi
+
+          # Validate branch name
+          if [ -z "$BRANCH" ]; then
+            echo "❌ Missing required field: branch"
             exit 1
           fi
 
@@ -65,7 +110,7 @@ jobs:
 
           echo "📋 Detected Details:"
           echo "  Branch: $BRANCH"
-          echo "  PR Number: $PR_NUMBER"
+          echo "  PR Number: $PR_NUMBER (auto-found: ${{ needs.find-pr.outputs.pr_found }})"
           echo "  Source Repo: ${REPO:-${{ env.KERNEL_TOPICS_REPO }}}"
           echo "  Is Topic: $IS_TOPIC"
           echo "  Action: $ACTION"
@@ -216,7 +261,7 @@ jobs:
 
   report-status:
     name: Report Status to Source PR
-    if: always()
+    if: always() && needs.detect-topic.outputs.pr_found == 'true'
     needs: [detect-topic, create-tag, promote-to-qcom-next, validate-and-build]
     runs-on: ubuntu-latest
     steps:
