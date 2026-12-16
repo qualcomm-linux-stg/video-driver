@@ -224,12 +224,37 @@ jobs:
 
           docker images | grep -- "$DOCKER_IMAGE" || true
 
+      - name: Create no-ccache KAS overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          overlay="$(dirname "$GITHUB_WORKSPACE")/meta-qcom/ci/no-ccache.yml"
+          cat > "$overlay" <<'EOF'
+          header:
+            version: 14
+
+          local_conf_header:
+            no-ccache: |
+              HOSTTOOLS:remove = "ccache"
+              INHERIT:remove = "ccache"
+            video-externalsrc: |
+              IMAGE_FEATURES += "enable-adbd"
+              IMAGE_INSTALL:append = " git"
+              EXTERNALSRC:pn-iris-video-dlkm = "/workspace/video-driver"
+              EXTERNALSRC_BUILD:pn-iris-video-dlkm = "/workspace/video-driver/build_iris"
+              S:pn-iris-video-dlkm = "${EXTERNALSRC}"
+              B:pn-iris-video-dlkm = "${EXTERNALSRC_BUILD}"
+              do_fetch:pn-iris-video-dlkm[noexec] = "1"
+              do_unpack:pn-iris-video-dlkm[noexec] = "1"
+          EOF
+          echo "=== Overlay written: $overlay ==="
+          cat "$overlay"
       - name: Build image
         uses: qualcomm-linux-stg/video-driver/.github/actions/build@video.qclinux.main
         with:
           machine: ${{ matrix.build_matrix.machine }}
           docker_image: ${{ inputs.docker_image }}
-          kas_file: ${{ matrix.build_matrix.kas_file }}
+          kas_file: ${{ matrix.build_matrix.kas_file }}:../meta-qcom/ci/no-ccache.yml
           build_command: ${{ matrix.build_matrix.build_command }}
           kas_local_conf_header: |
 
