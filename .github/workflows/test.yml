@@ -28,12 +28,6 @@ on:
         type: string
         required: true
 
-      status_context:
-        description: Context of the commit status
-        type: string
-        required: false
-        default: LAVA tests
-
     secrets:
       LAVA_OSS_TOKEN:
         description: LAVA authentication token
@@ -48,31 +42,8 @@ permissions:
   contents: read
 
 jobs:
-  report_pending:
-    name: Report tests as pending
-    runs-on: ubuntu-latest
-    permissions:
-      statuses: write
-    steps:
-      - name: Post pending status on the commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ inputs.commit_sha }}
-          REPO: ${{ inputs.build_repository }}
-          CONTEXT: ${{ inputs.status_context }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-
-          gh api "repos/${REPO}/statuses/${SHA}" \
-            -f state=pending \
-            -f context="${CONTEXT}" \
-            -f description="Tests are running" \
-            -f target_url="${RUN_URL}"
-
   test:
     name: LAVA test - ${{ matrix.build_matrix.machine }}
-    needs: report_pending
 
     runs-on:
       group: GHA-video-Stg-SelfHosted-RG
@@ -103,11 +74,8 @@ jobs:
 
           source_image="artifacts.codelinaro.org/clo-420-qli-registry/$DOCKER_IMAGE"
 
-          docker tag \
-            "$source_image" \
-            "$DOCKER_IMAGE" || true
-
-          docker images | grep -- "$DOCKER_IMAGE" || true
+          docker tag "$source_image" "$DOCKER_IMAGE" || true
+          docker image inspect "$DOCKER_IMAGE" >/dev/null
 
       - name: Record tested commit
         if: ${{ matrix.build_matrix.lavaname != '' }}
@@ -132,24 +100,24 @@ jobs:
 
           {
             echo "## LAVA Test Provenance"
-            echo ""
+            echo
             echo "- Repository: \`$BUILD_REPOSITORY\`"
             echo "- Commit: \`$COMMIT_SHA\`"
             echo "- Build run: \`$BUILD_RUN_ID\`"
             echo "- Machine: \`$MACHINE\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Download machine-scoped direct URLs
+      - name: Download machine-scoped presigned URLs
         if: ${{ matrix.build_matrix.lavaname != '' }}
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           repository: ${{ inputs.build_repository }}
           run-id: ${{ inputs.build_run_id }}
-          name: direct-urls-${{ matrix.build_matrix.machine }}
+          name: presigned-urls-${{ matrix.build_matrix.machine }}
           path: ${{ github.workspace }}
 
-      - name: Verify direct_urls.json
+      - name: Verify presigned_urls.json
         if: ${{ matrix.build_matrix.lavaname != '' }}
         shell: bash
         env:
@@ -158,39 +126,46 @@ jobs:
         run: |
           set -euo pipefail
 
-          direct_file="$WORKSPACE/direct_urls.json"
+          presigned_file="$WORKSPACE/presigned_urls.json"
           build_key="${MACHINE}_build.tar.gz"
 
-          if [ ! -f "$direct_file" ]; then
-            echo "::error::direct_urls.json not found"
+          if [ ! -f "$presigned_file" ]; then
+            echo "::error::presigned_urls.json not found"
             ls -la "$WORKSPACE"
             exit 1
           fi
 
-          jq empty "$direct_file"
-
-          build_url="$(jq -r --arg key "$build_key" '.[$key] // empty' "$direct_file")"
-
-          if [ -z "$build_url" ]; then
-            echo "::error::Missing direct URL for $build_key"
-            echo "=== Available direct URL keys ==="
-            jq -r 'keys[]' "$direct_file"
+          if [ ! -s "$presigned_file" ]; then
+            echo "::error::presigned_urls.json is empty"
             exit 1
           fi
 
-          echo "Build archive URL found for: $build_key"
-          echo "=== direct_urls.json keys ==="
-          jq -r 'keys[]' "$direct_file"
+          jq empty "$presigned_file"
 
-      - name: Clone LAVA job_render repository
+          echo "=== presigned_urls.json keys ==="
+          jq -r 'keys[]' "$presigned_file"
+
+          build_url="$(
+            jq -r --arg key "$build_key" '.[$key] // empty' "$presigned_file"
+          )"
+
+          if [ -z "$build_url" ]; then
+            echo "::error::Compressed combined build archive URL is missing"
+            echo "::error::Expected key: $build_key"
+            exit 1
+          fi
+
+          echo "presigned_urls.json verified"
+          echo "Build key: $build_key"
+          echo "Build URL: $build_url"
+
+      - name: Clone LAVA job render scripts
         if: ${{ matrix.build_matrix.lavaname != '' }}
         shell: bash
-        env:
-          WORKSPACE: ${{ github.workspace }}
         run: |
           set -euo pipefail
 
-          parent_dir="$(dirname "$WORKSPACE")"
+          parent_dir="$(dirname "$GITHUB_WORKSPACE")"
           job_render_dir="$parent_dir/job_render"
 
           rm -rf "$job_render_dir"
@@ -201,50 +176,83 @@ jobs:
             https://github.com/Manigurr/job_render \
             "$job_render_dir"
 
-          echo "job_render cloned into: $job_render_dir"
+          echo "job_render cloned"
+          echo "job_render commit: $(git -C "$job_render_dir" rev-parse HEAD)"
+          echo "job_render branch: $(git -C "$job_render_dir" branch --show-current)"
 
-          if [ ! -f "$job_render_dir/lava_Job_definition_generator.py" ]; then
-            echo "::error::lava_Job_definition_generator.py was not found"
-            exit 1
-          fi
-
-          if [ ! -d "$job_render_dir/templates" ]; then
-            echo "::error::job_render templates directory was not found"
-            exit 1
-          fi
-
-          echo "=== job_render repository ==="
-          git -C "$job_render_dir" log -1 --oneline
-
-          echo "=== Flasher template deployment content ==="
-          grep -n -A80 -B10 \
-            "Test_binaries.tar.gz\|ROOTFS_IMAGE\|downloads://overlay.tar.gz" \
+          sed -n '1,160p' \
             "$job_render_dir/templates/boot/flasher.jinja2" || true
+
+      - name: Verify job_render template
+        if: ${{ matrix.build_matrix.lavaname != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          parent_dir="$(dirname "$GITHUB_WORKSPACE")"
+          template="$parent_dir/job_render/templates/boot/flasher.jinja2"
+
+          if [ ! -f "$template" ]; then
+            echo "::error::Missing flasher template: $template"
+            exit 1
+          fi
+
+          echo "=== Active flasher template ==="
+          sed -n '1,240p' "$template"
+
+          if grep -Fq "grep -Rni" "$template"; then
+            echo "::error::Unsafe diagnostic grep command remains in flasher.jinja2"
+            grep -n "grep -Rni" "$template"
+            exit 1
+          fi
+
+          if grep -Fq "label=" "$template"; then
+            echo "::error::Manual rawprogram label patch must not be present"
+            grep -n "label=" "$template"
+            exit 1
+          fi
+
+          echo "flasher.jinja2 validation passed"
+
+      - name: Verify job_render path
+        if: ${{ matrix.build_matrix.lavaname != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          parent_dir="$(dirname "$GITHUB_WORKSPACE")"
+          job_render_dir="$parent_dir/job_render"
+
+          test -d "$job_render_dir"
+          test -f "$job_render_dir/lava_Job_definition_generator.py"
+          test -d "$job_render_dir/templates"
+          test -f "$job_render_dir/templates/boot/flasher.jinja2"
+
+          echo "job_render path verified: $job_render_dir"
 
       - name: Render LAVA job definition
         if: ${{ matrix.build_matrix.lavaname != '' }}
-        uses: qualcomm-linux-stg/video-driver/.github/actions/lava_job_render@video.qclinux.main
+        uses: qualcomm-linux-stg/video-driver/.github/actions/lava_job_render@kodiak_testing
         with:
           docker_image: ${{ inputs.docker_image }}
           machine: ${{ matrix.build_matrix.machine }}
           lavaname: ${{ matrix.build_matrix.lavaname }}
-          direct_urls_file: ${{ github.workspace }}/direct_urls.json
+          presigned_urls_file: ${{ github.workspace }}/presigned_urls.json
 
       - name: Verify rendered LAVA job
         if: ${{ matrix.build_matrix.lavaname != '' }}
         shell: bash
         env:
           WORKSPACE: ${{ github.workspace }}
-          MACHINE: ${{ matrix.build_matrix.machine }}
         run: |
           set -euo pipefail
 
-          job_render_dir="$(dirname "$WORKSPACE")/job_render"
-          job_file="$job_render_dir/renders/lava_job_definition.yaml"
+          parent_dir="$(dirname "$WORKSPACE")"
+          job_file="$parent_dir/job_render/renders/lava_job_definition.yaml"
 
           if [ ! -f "$job_file" ]; then
             echo "::error::Rendered LAVA job not found: $job_file"
-            find "$job_render_dir" -maxdepth 4 -type f -print || true
+            find "$parent_dir/job_render" -maxdepth 8 -type f -print | sort || true
             exit 1
           fi
 
@@ -254,65 +262,72 @@ jobs:
           fi
 
           echo "=== Rendered LAVA job ==="
-          sed -n '1,320p' "$job_file"
+          sed -n '1,300p' "$job_file"
 
-          echo "Rendered LAVA job validation completed for $MACHINE"
-
-      - name: Verify rendered job_render deployment
+      - name: Verify rendered LAVA job configuration
         if: ${{ matrix.build_matrix.lavaname != '' }}
         shell: bash
         env:
           WORKSPACE: ${{ github.workspace }}
-          MACHINE: ${{ matrix.build_matrix.machine }}
         run: |
           set -euo pipefail
 
-          job_render_dir="$(dirname "$WORKSPACE")/job_render"
-          job_file="$job_render_dir/renders/lava_job_definition.yaml"
+          parent_dir="$(dirname "$WORKSPACE")"
+          job_file="$parent_dir/job_render/renders/lava_job_definition.yaml"
 
           if [ ! -f "$job_file" ]; then
             echo "::error::Rendered LAVA job not found: $job_file"
             exit 1
           fi
 
-          echo "Validating deployment entries in rendered job"
-
-          if ! grep -qF "Test_binaries.tar.gz" "$job_file"; then
-            echo "::error::Test_binaries.tar.gz was not found in the rendered LAVA job"
+          if ! grep -q '^device_type:' "$job_file"; then
+            echo "::error::device_type is missing from rendered LAVA job"
             exit 1
           fi
 
-          if ! grep -qF "downloads://overlay.tar.gz" "$job_file"; then
-            echo "::error::downloads://overlay.tar.gz was not found in the rendered LAVA job"
+          if ! grep -qE 'url:.*_build\.tar\.gz' "$job_file"; then
+            echo "::error::Compressed combined build archive (_build.tar.gz) URL is missing"
             exit 1
           fi
 
-          if ! grep -qF "ROOTFS_IMAGE=rootfs.img" "$job_file"; then
-            echo "::error::ROOTFS_IMAGE=rootfs.img was not found in the rendered LAVA job"
+          if grep -qE 'url:.*_build\.tar([[:space:]]|$)' "$job_file"; then
+            echo "::error::Uncompressed combined build archive (_build.tar) URL must not be used"
+            grep -nE 'url:.*_build\.tar' "$job_file" || true
             exit 1
           fi
 
-          if ! grep -qF "OVERLAY=overlay.tar.gz" "$job_file"; then
-            echo "::error::OVERLAY=overlay.tar.gz was not found in the rendered LAVA job"
+          if grep -qE 'url:.*rootfs\.img' "$job_file"; then
+            echo "::error::rootfs.img must not appear as a separate download URL"
             exit 1
           fi
 
-          if ! grep -qF "OVERLAY_PATH=/" "$job_file"; then
-            echo "::error::OVERLAY_PATH=/ was not found in the rendered LAVA job"
+          if grep -qE "url:[[:space:]]*['\"]?[[:space:]]*['\"]?$" "$job_file"; then
+            echo "::error::Empty URL found in rendered LAVA job"
+            grep -n "url:" "$job_file" || true
             exit 1
           fi
 
-          if ! grep -qF "DEVICE_TYPE=" "$job_file"; then
-            echo "::error::DEVICE_TYPE was not found in the rendered LAVA job"
+          if ! grep -q 'OVERLAY=overlay.tar.gz' "$job_file"; then
+            echo "::error::OVERLAY setting is missing"
             exit 1
           fi
 
-          if ! grep -qF "PORT=0" "$job_file"; then
-            echo "::error::PORT=0 was not found in the rendered LAVA job"
+          if ! grep -q 'OVERLAY_PATH=/' "$job_file"; then
+            echo "::error::OVERLAY_PATH setting is missing"
             exit 1
           fi
 
-          echo "✅ job_render deployment content is valid for $MACHINE"
+          if ! grep -q 'downloads://overlay.tar.gz' "$job_file"; then
+            echo "::error::overlay.tar.gz deploy image is missing"
+            exit 1
+          fi
+
+          if ! grep -q 'Test_binaries.tar.gz' "$job_file"; then
+            echo "::error::Test_binaries.tar.gz is missing"
+            exit 1
+          fi
+
+          echo "Rendered LAVA job configuration verified"
 
       - name: Verify LAVA Docker environment
         if: ${{ matrix.build_matrix.lavaname != '' }}
@@ -322,23 +337,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          echo "=== Docker image ==="
           docker image inspect "$DOCKER_IMAGE" >/dev/null
 
-          echo "=== lavacli path and version ==="
-          docker run --rm \
-            "$DOCKER_IMAGE" \
+          docker run --rm "$DOCKER_IMAGE" \
             bash -c '
               set -euo pipefail
               command -v lavacli
               lavacli --version
-            '
-
-          echo "=== LAVA DNS resolution ==="
-          docker run --rm \
-            "$DOCKER_IMAGE" \
-            bash -c '
-              set -euo pipefail
               getent hosts lava-oss.qualcomm.com
             '
 
@@ -351,6 +356,7 @@ jobs:
           LAVA_OSS_TOKEN: ${{ secrets.LAVA_OSS_TOKEN }}
           LAVA_OSS_USER: ${{ secrets.LAVA_OSS_USER }}
           WORKSPACE: ${{ github.workspace }}
+          MACHINE: ${{ matrix.build_matrix.machine }}
         run: |
           set -euo pipefail
 
@@ -364,8 +370,8 @@ jobs:
             exit 1
           fi
 
-          job_render_dir="$(dirname "$WORKSPACE")/job_render"
-          parent_dir="$(dirname "$job_render_dir")"
+          parent_dir="$(dirname "$WORKSPACE")"
+          job_render_dir="$parent_dir/job_render"
           job_file="$job_render_dir/renders/lava_job_definition.yaml"
           submission_log="$WORKSPACE/lava-submit-output.txt"
 
@@ -373,11 +379,6 @@ jobs:
             echo "::error::LAVA job file not found: $job_file"
             exit 1
           fi
-
-          echo "=== LAVA job file before submission ==="
-          sed -n '1,320p' "$job_file"
-
-          echo "=== Starting LAVA submission ==="
 
           set +e
 
@@ -387,57 +388,62 @@ jobs:
             -e LAVA_OSS_TOKEN \
             -e LAVA_OSS_USER \
             "$DOCKER_IMAGE" \
-            bash -s 2>&1 <<'CONTAINER_SCRIPT' | tee "$submission_log"
+            bash -c '
+              set -euo pipefail
 
-          set -euo pipefail
+              lavacli identities add \
+                --token "$LAVA_OSS_TOKEN" \
+                --uri https://lava-oss.qualcomm.com/RPC2 \
+                --username "$LAVA_OSS_USER" \
+                production
 
-          echo "Configuring lavacli identity"
-
-          lavacli identities add \
-            --token "$LAVA_OSS_TOKEN" \
-            --uri https://lava-oss.qualcomm.com/RPC2 \
-            --username "$LAVA_OSS_USER" \
-            production
-
-          echo "Submitting LAVA job"
-
-          lavacli -i production jobs submit \
-            ./renders/lava_job_definition.yaml
-
-          CONTAINER_SCRIPT
+              lavacli -i production jobs submit \
+                ./renders/lava_job_definition.yaml
+            ' 2>&1 | tee "$submission_log"
 
           docker_status="${PIPESTATUS[0]}"
 
           set -e
 
-          echo "=== Complete LAVA submission output ==="
-          cat "$submission_log"
-
           if [ "$docker_status" -ne 0 ]; then
             echo "::error::LAVA submission failed with exit code $docker_status"
+            cat "$submission_log"
             exit "$docker_status"
           fi
 
           job_id="$(
-            grep -Eo \
-              '(^|[^0-9])[0-9]{1,}([^0-9]|$)' \
+            grep -Eio \
+              '(job[[:space:]]+)?([0-9]{4,})' \
               "$submission_log" |
-              grep -Eo '[0-9]+' |
+              grep -Eo '[0-9]{4,}' |
               tail -n 1 |
               tr -d '[:space:]'
           )"
 
           if ! [[ "$job_id" =~ ^[0-9]+$ ]]; then
             echo "::error::Unable to extract a numeric LAVA job ID"
-            echo "::error::Review lava-submit-output.txt for the complete response"
+            cat "$submission_log"
             exit 1
           fi
 
-          echo "JOB_ID=$job_id" >> "$GITHUB_ENV"
-          echo "job_id=$job_id" >> "$GITHUB_OUTPUT"
-          echo "job_url=https://lava-oss.qualcomm.com/scheduler/job/$job_id" >> "$GITHUB_OUTPUT"
+          job_url="https://lava-oss.qualcomm.com/scheduler/job/$job_id"
 
-          echo "LAVA job submitted: https://lava-oss.qualcomm.com/scheduler/job/$job_id"
+          echo "JOB_ID=$job_id" >> "$GITHUB_ENV"
+          echo "JOB_URL=$job_url" >> "$GITHUB_ENV"
+
+          echo "job_id=$job_id" >> "$GITHUB_OUTPUT"
+          echo "job_url=$job_url" >> "$GITHUB_OUTPUT"
+
+          echo "LAVA job submitted: $job_id"
+          echo "LAVA job URL: $job_url"
+
+          {
+            echo "### LAVA Job Submitted"
+            echo
+            echo "- Machine: \`$MACHINE\`"
+            echo "- Job ID: [$job_id]($job_url)"
+            echo "- Job URL: $job_url"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Poll LAVA job and validate all testcases
         if: ${{ success() && matrix.build_matrix.lavaname != '' }}
@@ -747,7 +753,6 @@ jobs:
           {
             echo "### LAVA Job Summary"
             echo
-
             echo "- Machine: \`$MACHINE\`"
 
             if [ -n "$job_url" ]; then
@@ -757,96 +762,3 @@ jobs:
               echo "- Job ID: \`$job_id\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
-
-  report_result:
-    name: Report tests result
-    needs: [report_pending, test]
-    if: ${{ always() && needs.report_pending.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-      statuses: write
-    steps:
-      - name: Download LAVA logs of all machines
-        uses: actions/download-artifact@v4
-        with:
-          pattern: lava-results-*
-          path: lava-results
-        continue-on-error: true
-
-      - name: Publish report and capture publishing log
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ inputs.commit_sha }}
-          REPO: ${{ inputs.build_repository }}
-          CONTEXT: ${{ inputs.status_context }}
-          RESULT: ${{ needs.test.result }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-
-          publish_log="report-publish.log"
-
-          {
-            echo "=== Report publishing log ($(date -u '+%Y-%m-%dT%H:%M:%SZ')) ==="
-            echo "Repository : $REPO"
-            echo "Commit SHA : $SHA"
-            echo "Context    : $CONTEXT"
-            echo "Result     : $RESULT"
-            echo "Run URL    : $RUN_URL"
-            echo
-            echo "=== Per-machine testcase results ==="
-            shopt -s nullglob
-            for f in lava-results/*/lava-testcase-results-*.txt; do
-              echo "--- $f"
-              cat "$f"
-            done
-            echo
-            echo "=== Per-machine LAVA status (last 20 lines) ==="
-            for f in lava-results/*/lava-status-*.txt; do
-              echo "--- $f"
-              tail -n 20 "$f"
-            done
-          } 2>&1 | tee "$publish_log"
-
-          if [ "$RESULT" = "success" ]; then
-            STATE=success
-          else
-            STATE=failure
-          fi
-
-          set +e
-          {
-            echo
-            echo "=== Posting commit status: $STATE ==="
-            gh api "repos/${REPO}/statuses/${SHA}" \
-              -f state="${STATE}" \
-              -f context="${CONTEXT}" \
-              -f description="Tests finished: ${STATE}" \
-              -f target_url="${RUN_URL}"
-          } 2>&1 | tee -a "$publish_log"
-          post_rc="${PIPESTATUS[0]}"
-          set -e
-
-          {
-            echo "### Report publishing log"
-            echo
-            echo '```'
-            tail -n 200 "$publish_log"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          if [ "$post_rc" -ne 0 ]; then
-            echo "::error::Failed to post final commit status"
-            exit "$post_rc"
-          fi
-
-      - name: Upload report publishing log
-        if: ${{ always() }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: report-publish-log
-          path: report-publish.log
-          if-no-files-found: ignore
-          retention-days: 7
