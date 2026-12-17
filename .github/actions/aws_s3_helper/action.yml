@@ -31,9 +31,9 @@ inputs:
     required: true
 
 outputs:
-  direct_url:
-    description: Direct URL for the uploaded file
-    value: ${{ steps.sync-data.outputs.direct_url }}
+  presigned_url:
+    description: Pre-signed URL for the uploaded file
+    value: ${{ steps.sync-data.outputs.presigned_url }}
 
   s3_location:
     description: Upload location
@@ -85,7 +85,7 @@ runs:
               exit 1
             fi
 
-            manifest="$WORKSPACE/direct_urls.json"
+            manifest="$WORKSPACE/presigned_urls.json"
             manifest_parts="$WORKSPACE/.presigned_urls_parts"
 
             rm -rf -- "$manifest_parts"
@@ -111,11 +111,15 @@ runs:
                 "$resolved_file" \
                 "s3://$S3_BUCKET/$object_key"
 
-              direct_url="https://${S3_BUCKET}.s3.amazonaws.com/${object_key}"
+              presigned_url="$(
+                aws s3 presign \
+                  "s3://$S3_BUCKET/$object_key" \
+                  --expires-in 259200
+              )"
 
               jq -n \
                 --arg filename "$filename" \
-                --arg url "$direct_url" \
+                --arg url "$presigned_url" \
                 '{($filename): $url}' > "$part_file"
 
               index=$((index + 1))
@@ -147,9 +151,13 @@ runs:
               "$resolved_file" \
               "s3://$S3_BUCKET/$object_key"
 
-            direct_url="https://${S3_BUCKET}.s3.amazonaws.com/${object_key}"
+            presigned_url="$(
+              aws s3 presign \
+                "s3://$S3_BUCKET/$object_key" \
+                --expires-in 259200
+            )"
 
-            printf 'direct_url=%s\n' "$direct_url" >> "$GITHUB_OUTPUT"
+            printf 'presigned_url=%s\n' "$presigned_url" >> "$GITHUB_OUTPUT"
             ;;
 
           download)
@@ -168,10 +176,10 @@ runs:
 
         echo "::endgroup::"
 
-    - name: Upload direct URL manifest
+    - name: Upload pre-signed URL manifest
       if: inputs.mode == 'multi-upload'
       uses: actions/upload-artifact@v4
       with:
-        name: direct_urls.json
-        path: ${{ github.workspace }}/direct_urls.json
+        name: presigned_urls.json
+        path: ${{ github.workspace }}/presigned_urls.json
         retention-days: 3
