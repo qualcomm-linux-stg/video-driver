@@ -1,26 +1,20 @@
 name: LAVA Job Render
 description: Render a LAVA job definition
-
 inputs:
   docker_image:
     description: Docker image to use for rendering
     required: true
-
   machine:
     description: Target machine name
     required: true
-
   lavaname:
     description: LAVA device type name
     required: true
-
   direct_urls_file:
     description: Absolute path to direct_urls.json
     required: true
-
 runs:
   using: composite
-
   steps:
     - name: Extract direct build archive URL
       id: extract_urls
@@ -30,45 +24,55 @@ runs:
         DIRECT_FILE: ${{ inputs.direct_urls_file }}
       run: |
         set -euo pipefail
-
         build_key="${MACHINE}_build.tar.gz"
-
         if [ ! -f "$DIRECT_FILE" ]; then
           echo "::error::Direct URL file not found: $DIRECT_FILE"
           exit 1
         fi
-
         if [ ! -s "$DIRECT_FILE" ]; then
           echo "::error::Direct URL file is empty: $DIRECT_FILE"
           exit 1
         fi
-
         if ! jq empty "$DIRECT_FILE"; then
           echo "::error::Invalid JSON in direct URL file: $DIRECT_FILE"
           exit 1
         fi
-
         echo "=== Direct URL keys ==="
         jq -r 'keys[]' "$DIRECT_FILE"
-
         build_url="$(
           jq -r --arg key "$build_key" '.[$key] // empty' "$DIRECT_FILE"
         )"
-
         if [ -z "$build_url" ]; then
           echo "::error::Compressed combined build archive URL is missing"
           echo "::error::Expected key: $build_key"
           exit 1
         fi
-
         echo "Build archive found: $build_key"
         echo "Build archive type: gzip-compressed tar archive"
+
+        # --- NEW: convert raw S3 URL to the QLI proxy URL -------------------
+        # https://<bucket>.s3.amazonaws.com/<key>
+        #   -> https://qli-stg-artifacts.qualcomm.com/<bucket>/<key>
+        # This lets the job_render template's startswith() check match so the
+        # QLIAuthorization header is rendered.
+        original_url="$build_url"
+        build_url="$(
+          printf '%s' "$build_url" |
+            sed -E 's#^https://([^./]+)\.s3\.amazonaws\.com/#https://qli-stg-artifacts.qualcomm.com/\1/#'
+        )"
+        if [ "$original_url" != "$build_url" ]; then
+          echo "Rewrote raw S3 URL to QLI proxy URL"
+          echo "  from: $original_url"
+          echo "  to  : $build_url"
+        else
+          echo "Build URL used as-is: $build_url"
+        fi
+        # --------------------------------------------------------------------
 
         {
           printf 'build_key=%s\n' "$build_key"
           printf 'build_url=%s\n' "$build_url"
         } >> "$GITHUB_OUTPUT"
-
     - name: Write synthetic cloudData.json and metadata.json
       id: write_json
       shell: bash
@@ -79,65 +83,50 @@ runs:
         WORKSPACE: ${{ github.workspace }}
       run: |
         set -euo pipefail
-
         job_render_dir="$(dirname "$WORKSPACE")/job_render"
         data_dir="$job_render_dir/data"
-
         if [ ! -d "$job_render_dir" ]; then
           echo "::error::job_render directory was not found: $job_render_dir"
           exit 1
         fi
-
         mkdir -p "$data_dir"
-
         case "$MACHINE" in
           qcs9100-ride-sx)
             dtb_name="qcs9100-ride-r3"
             ;;
-
           qcs8300-ride-sx)
             dtb_name="qcs8300-ride"
             ;;
-
           rb3gen2-core-kit)
             dtb_name="qcs6490-rb3gen2"
             ;;
-
           qcs615-ride)
             dtb_name="qcs615-ride"
             ;;
-
           sm8750-mtp)
             dtb_name="sm8750-mtp"
             ;;
-
           kaanapali-mtp)
             dtb_name="kaanapali-mtp"
             ;;
-
           shikra|shikra-evk)
             dtb_name="shikra"
             ;;
-
           glymur|glymur-crd)
             dtb_name="glymur"
             ;;
-
           *)
             dtb_name="$MACHINE"
             ;;
         esac
-
         if [ "$MACHINE" = "shikra-evk" ] &&
            [ "$LAVA_NAME" != "shikra-iqs-evk" ]; then
           echo "::error::Invalid Shikra LAVA name: $LAVA_NAME"
           echo "::error::Expected: shikra-iqs-evk"
           exit 1
         fi
-
         printf 'dtb_name=%s\n' "$dtb_name" >> "$GITHUB_OUTPUT"
         printf 'job_render_dir=%s\n' "$job_render_dir" >> "$GITHUB_OUTPUT"
-
         jq -n \
           --arg machine "$MACHINE" \
           --arg lavaname "$LAVA_NAME" \
@@ -200,7 +189,6 @@ runs:
             owner: "production",
             submitter: "service:pipeline"
           }' > "$data_dir/cloudData.json"
-
         jq -n \
           --arg dtb_key "dtbs/qcom/${dtb_name}.dtb" \
           '{
@@ -216,13 +204,10 @@ runs:
               ($dtb_key): ""
             }
           }' > "$data_dir/metadata.json"
-
         echo "=== cloudData.json ==="
         jq . "$data_dir/cloudData.json"
-
         echo "=== metadata.json ==="
         jq . "$data_dir/metadata.json"
-
     - name: Render LAVA job definition
       shell: bash
       env:
@@ -233,27 +218,21 @@ runs:
         WORKSPACE: ${{ github.workspace }}
       run: |
         set -euo pipefail
-
         job_render_dir="$(dirname "$WORKSPACE")/job_render"
         renders_dir="$job_render_dir/renders"
-
         if [ ! -d "$job_render_dir" ]; then
           echo "::error::job_render directory not found: $job_render_dir"
           exit 1
         fi
-
         rm -rf "$renders_dir"
         mkdir -p "$renders_dir"
-
         echo "=== Render input files ==="
         find "$job_render_dir/data" \
           -maxdepth 2 \
           -type f \
           -print \
           -exec sed -n '1,40p' {} \;
-
         echo "=== Starting LAVA renderer ==="
-
         docker run --rm \
           --workdir /job_render \
           --mount "type=bind,src=$job_render_dir,dst=/job_render" \
@@ -265,37 +244,28 @@ runs:
           "$DOCKER_IMAGE" \
           bash -c '
             set -euo pipefail
-
             test -f /job_render/lava_Job_definition_generator.py
             test -f /job_render/data/cloudData.json
             test -f /job_render/data/metadata.json
-
             export BOOT_METHOD=flasher
-
             python3 /job_render/lava_Job_definition_generator.py \
               --localjson /job_render/data/cloudData.json \
               --meta-qcom \
               --video_pre-merge
-
             echo "=== YAML files generated inside container ==="
-
             find /job_render \
               -maxdepth 8 \
               -type f \
               \( -name "*.yaml" -o -name "*.yml" -o -name "*.log" \) \
               -print | sort
           '
-
         echo "=== YAML and log files generated on host ==="
-
         find "$job_render_dir" \
           -maxdepth 8 \
           -type f \
           \( -name "*.yaml" -o -name "*.yml" -o -name "*.log" \) \
           -print | sort || true
-
         yaml_file="$renders_dir/lava_job_definition.yaml"
-
         if [ ! -f "$yaml_file" ]; then
           discovered_yaml="$(
             find "$job_render_dir" \
@@ -307,36 +277,28 @@ runs:
               \) \
               -print -quit
           )"
-
           if [ -n "$discovered_yaml" ] &&
              [ "$discovered_yaml" != "$yaml_file" ]; then
             echo "Discovered rendered YAML at: $discovered_yaml"
             cp "$discovered_yaml" "$yaml_file"
           fi
         fi
-
         if [ ! -f "$yaml_file" ]; then
           echo "::error::Rendered YAML not found: $yaml_file"
-
           echo "=== Renderer logs ==="
           find "$job_render_dir/logs" \
             -type f \
             -print \
             -exec tail -n 120 {} \; || true
-
           echo "=== Complete job_render directory ==="
           find "$job_render_dir" -maxdepth 4 -print | sort || true
-
           exit 1
         fi
-
         if [ ! -s "$yaml_file" ]; then
           echo "::error::Rendered YAML is empty: $yaml_file"
           exit 1
         fi
-
         echo "Rendered YAML created: $yaml_file"
-
     - name: Patch device_type in rendered YAML
       shell: bash
       env:
@@ -345,21 +307,17 @@ runs:
         WORKSPACE: ${{ github.workspace }}
       run: |
         set -euo pipefail
-
         job_render_dir="$(dirname "$WORKSPACE")/job_render"
         yaml_file="$job_render_dir/renders/lava_job_definition.yaml"
-
         if [ ! -f "$yaml_file" ]; then
           echo "::error::Rendered YAML not found: $yaml_file"
           find "$job_render_dir" -maxdepth 8 -type f -print | sort || true
           exit 1
         fi
-
         if [ ! -s "$yaml_file" ]; then
           echo "::error::Rendered YAML is empty: $yaml_file"
           exit 1
         fi
-
         if [ "$MACHINE" = "shikra-evk" ] &&
            [ "$LAVA_NAME" != "shikra-iqs-evk" ]; then
           echo "::error::Invalid Shikra device mapping"
@@ -368,9 +326,7 @@ runs:
           echo "::error::Expected LAVA_NAME=shikra-iqs-evk"
           exit 1
         fi
-
         tmp_file="${yaml_file}.tmp"
-
         if grep -qE '^device_type[[:space:]]*:' "$yaml_file"; then
           sed \
             "s|^device_type[[:space:]]*:.*|device_type: ${LAVA_NAME}|" \
@@ -381,12 +337,9 @@ runs:
             cat "$yaml_file"
           } > "$tmp_file"
         fi
-
         mv "$tmp_file" "$yaml_file"
-
         echo "Patched device_type for $MACHINE -> $LAVA_NAME"
         grep -n '^device_type:' "$yaml_file"
-
     - name: Validate rendered LAVA job
       shell: bash
       env:
@@ -395,20 +348,16 @@ runs:
         WORKSPACE: ${{ github.workspace }}
       run: |
         set -euo pipefail
-
         job_render_dir="$(dirname "$WORKSPACE")/job_render"
         yaml_file="$job_render_dir/renders/lava_job_definition.yaml"
-
         if [ ! -f "$yaml_file" ]; then
           echo "::error::Rendered YAML not found: $yaml_file"
           exit 1
         fi
-
         if [ ! -s "$yaml_file" ]; then
           echo "::error::Rendered YAML is empty: $yaml_file"
           exit 1
         fi
-
         if [ "$MACHINE" = "shikra-evk" ]; then
           if [ "$LAVA_NAME" != "shikra-iqs-evk" ]; then
             echo "::error::Invalid Shikra LAVA mapping"
@@ -417,53 +366,60 @@ runs:
             echo "::error::Expected LAVA_NAME=shikra-iqs-evk"
             exit 1
           fi
-
           if ! grep -qE '^device_type:[[:space:]]*shikra-iqs-evk[[:space:]]*$' "$yaml_file"; then
             echo "::error::Rendered Shikra device_type is not shikra-iqs-evk"
             grep -n '^device_type:' "$yaml_file" || true
             exit 1
           fi
         fi
-
         if ! grep -qE '^device_type:[[:space:]]*[^[:space:]]+' "$yaml_file"; then
           echo "::error::device_type is missing or empty in rendered YAML"
           exit 1
         fi
-
         if ! grep -qE 'url:.*_build\.tar\.gz' "$yaml_file"; then
           echo "::error::Compressed combined build archive (_build.tar.gz) URL is missing from rendered LAVA job"
           exit 1
         fi
-
         if grep -qE 'url:.*_build\.tar([[:space:]]|$)' "$yaml_file"; then
           echo "::error::Uncompressed combined build archive (_build.tar) must not be used"
           grep -nE 'url:.*_build\.tar' "$yaml_file" || true
           exit 1
         fi
-
         if grep -qE 'url:.*rootfs\.img' "$yaml_file"; then
           echo "::error::rootfs.img must not appear as a separate download URL"
           exit 1
         fi
-
         if grep -qE "url:[[:space:]]*['\"]?[[:space:]]*['\"]?$" "$yaml_file"; then
           echo "::error::Empty URL found in rendered LAVA job"
           grep -n "url:[[:space:]]*['\"]" "$yaml_file" || true
           exit 1
         fi
-
         if grep -E 'url:.*combined_flash\.tar' "$yaml_file" |
            grep -qE 'https?://|s3://'; then
           echo "::error::combined_flash.tar must not appear as a direct S3/HTTP download URL"
           exit 1
         fi
 
+        # --- NEW: raw S3 URL / QLIAuthorization guards -----------------------
+        if grep -qE 'url:.*\.s3\.amazonaws\.com' "$yaml_file"; then
+          echo "::error::Raw S3 URL found in rendered LAVA job; expected qli-stg-artifacts proxy URL"
+          grep -nE 'url:.*\.s3\.amazonaws\.com' "$yaml_file" || true
+          exit 1
+        fi
+        if grep -qE 'url:.*qli-stg-artifacts\.qualcomm\.com' "$yaml_file" &&
+           ! grep -q 'QLIAuthorization' "$yaml_file"; then
+          echo "::error::QLIAuthorization header is missing for qli-stg-artifacts URL"
+          echo "::error::Check the startswith() condition in the job_render template"
+          exit 1
+        fi
+        # --------------------------------------------------------------------
+
         echo "=== Final rendered LAVA job ==="
         sed -n '1,320p' "$yaml_file"
-
         echo "Rendered LAVA job validation passed for $MACHINE"
         echo "  - device_type                : present"
         echo "  - flash_image (_build.tar.gz): present as download URL"
+        echo "  - QLIAuthorization           : present for qli-stg-artifacts URL"
         echo "  - rootfs.img                 : extracted from archive"
         echo "  - empty URLs                 : none"
         echo "  - combined_flash.tar         : intermediate only"
