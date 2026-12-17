@@ -164,20 +164,31 @@ runs:
         if [ -n "${EXTRA_PACKAGES:-}" ]; then
           echo "Extra packages: $EXTRA_PACKAGES"
 
-          # Step 1+2: install packages as root in a named container, then commit it (no sleep race)
-          TEMP_IMAGE="${DOCKER_IMAGE}-with-extra-$$"
-          CONTAINER_NAME="extra-pkgs-$$"
-          docker run --name "$CONTAINER_NAME" \
-            --user root \
+          # Step 1: install packages as root
+          docker run --rm \
+            -v "${WORKSPACE_ROOT}:/workspace" \
+            -w "/workspace/${REPO_NAME}" \
             "$DOCKER_IMAGE" \
             bash -lc "
-              set -e
+              echo '=== Installing extra packages as root ==='
               apt-get update -qq
               apt-get install -y --no-install-recommends ${EXTRA_PACKAGES}
+              echo '=== Installed: ==='
               dpkg -l ${EXTRA_PACKAGES}
             "
-          docker commit "$CONTAINER_NAME" "$TEMP_IMAGE"
-          docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+
+          # Step 2: commit the modified container as a temporary image
+          TEMP_IMAGE="${DOCKER_IMAGE}-with-extra-$$"
+
+          CONTAINER_ID=$(docker run --rm -d \
+            -v "${WORKSPACE_ROOT}:/workspace" \
+            "$DOCKER_IMAGE" \
+            bash -lc "apt-get update -qq && apt-get install -y --no-install-recommends ${EXTRA_PACKAGES} && sleep 5")
+
+          sleep 6
+          docker commit "$CONTAINER_ID" "$TEMP_IMAGE" || true
+          docker rm -f "$CONTAINER_ID" 2>/dev/null || true
+
           # Step 3: run build with the updated image as build user
           docker run --rm \
             --user "${USER_ID}:${GROUP_ID}" \
