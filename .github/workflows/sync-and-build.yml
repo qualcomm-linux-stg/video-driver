@@ -23,6 +23,7 @@ on:
         type: string
         required: true
 
+
 permissions:
   contents: read
 
@@ -50,24 +51,17 @@ jobs:
           set -euo pipefail
 
           echo "=== Disk before clean ==="
-          df -h
+          df -hT
 
           rm -rf "$WORKSPACE/build/tmp" || true
-          rm -rf "$WORKSPACE/build" || true
-          rm -rf "$WORKSPACE/downloads" || true
-          rm -rf "$WORKSPACE/artifacts" || true
-          rm -rf "$WORKSPACE/archive-validation" || true
-          rm -rf "$WORKSPACE/v4l-video-test-app/build" || true
-          rm -rf "$WORKSPACE/qcomflash-staging" || true
-          rm -f "$WORKSPACE/"*_build.tar || true
-          rm -f "$WORKSPACE/"*_build.tar.gz || true
-          rm -f "$WORKSPACE/"*_archive_manifest.txt || true
           rm -f "$(dirname "$WORKSPACE")/kas_local_conf_header.txt" || true
+          rm -rf "$WORKSPACE/classes" || true
+          rm -rf "$WORKSPACE/archive-validation" || true
+          rm -f "$WORKSPACE/"*_archive_manifest.txt || true
 
           echo "=== Disk after clean ==="
-          df -h
-
-          echo "=== Memory ==="
+          df -hT
+          df -ih
           free -h
 
       - name: Validate build inputs
@@ -89,60 +83,7 @@ jobs:
           fi
 
           echo "Source repository: $SOURCE_REPOSITORY"
-          echo "Commit SHA:       $COMMIT_SHA"
-
-      - name: Validate matrix entry
-        shell: bash
-        env:
-          MACHINE: ${{ matrix.build_matrix.machine }}
-          IMAGE_NAME: ${{ matrix.build_matrix.image_name }}
-          PREBUILT_ARTIFACT: ${{ matrix.build_matrix.prebuilt_artifact }}
-        run: |
-          set -euo pipefail
-
-          if [ -z "$MACHINE" ]; then
-            echo "::error::matrix.build_matrix.machine is empty"
-            exit 1
-          fi
-
-          if [ -z "$IMAGE_NAME" ]; then
-            echo "::error::matrix.build_matrix.image_name is empty"
-            exit 1
-          fi
-
-          if [ -z "$PREBUILT_ARTIFACT" ]; then
-            echo "::error::matrix.build_matrix.prebuilt_artifact is empty for machine: $MACHINE"
-            exit 1
-          fi
-
-          if [[ "$MACHINE" =~ [[:space:]\;\&\|\<\>\`\'\"] ]]; then
-            echo "::error::Invalid machine value: $MACHINE"
-            exit 1
-          fi
-
-          if [[ "$IMAGE_NAME" =~ [[:space:]\;\&\|\<\>\`\'\"] ]]; then
-            echo "::error::Invalid image_name value: $IMAGE_NAME"
-            exit 1
-          fi
-
-          if [[ "$PREBUILT_ARTIFACT" =~ [[:space:]\;\&\|\<\>\`\'\"] ]]; then
-            echo "::error::Invalid prebuilt_artifact value: $PREBUILT_ARTIFACT"
-            exit 1
-          fi
-
-          case "$PREBUILT_ARTIFACT" in
-            *.rootfs.qcomflash.tar.gz)
-              ;;
-            *)
-              echo "::error::prebuilt_artifact must end with .rootfs.qcomflash.tar.gz"
-              echo "::error::Current value: $PREBUILT_ARTIFACT"
-              exit 1
-              ;;
-          esac
-
-          echo "Machine           : $MACHINE"
-          echo "Image name        : $IMAGE_NAME"
-          echo "Prebuilt artifact : $PREBUILT_ARTIFACT"
+          echo "Commit SHA:        $COMMIT_SHA"
 
       - name: Checkout exact HEAD commit
         uses: actions/checkout@v4
@@ -185,11 +126,109 @@ jobs:
 
           echo "Correct repository and commit checked out"
 
+      - name: Validate matrix build configuration
+        shell: bash
+        env:
+          MACHINE: '${{ matrix.build_matrix.machine }}'
+          KAS_FILE: '${{ matrix.build_matrix.kas_file }}'
+          LAVA_NAME: '${{ matrix.build_matrix.lavaname }}'
+          BUILD_COMMAND: '${{ matrix.build_matrix.build_command }}'
+          IMAGE_NAME: '${{ matrix.build_matrix.image_name }}'
+        run: |
+          set -euo pipefail
+
+          echo "=== Matrix build configuration ==="
+          echo "Machine:       $MACHINE"
+          echo "KAS file:      $KAS_FILE"
+          echo "Lava name:     ${LAVA_NAME:-<not-set>}"
+          echo "Build command: $BUILD_COMMAND"
+          echo "Image name:    $IMAGE_NAME"
+          echo "=================================="
+
+          if [ -z "$MACHINE" ]; then
+            echo "::error::Matrix field 'machine' is empty"
+            exit 1
+          fi
+
+          if [ -z "$KAS_FILE" ]; then
+            echo "::error::Matrix field 'kas_file' is empty"
+            exit 1
+          fi
+
+          if [ -z "$BUILD_COMMAND" ]; then
+            echo "::error::Matrix field 'build_command' is empty"
+            exit 1
+          fi
+
+          if [ -z "$IMAGE_NAME" ]; then
+            echo "::error::Matrix field 'image_name' is empty"
+            exit 1
+          fi
+
+      - name: Clone meta-qcom as sibling repository
+        shell: bash
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+
+          parent_dir="$(dirname "$WORKSPACE")"
+          meta_qcom_dir="$parent_dir/meta-qcom"
+
+          rm -rf "$meta_qcom_dir"
+
+          git clone \
+            --depth 1 \
+            https://github.com/qualcomm-linux/meta-qcom \
+            "$meta_qcom_dir"
+
+          echo "=== Parent workspace ==="
+          ls -la "$parent_dir"
+
+          echo "=== meta-qcom/ci ==="
+          ls -la "$meta_qcom_dir/ci" || true
+
       - name: Pull Docker image
         uses: qualcomm-linux/kernel-config/.github/actions/pull_docker_image@main
         with:
           image: ${{ inputs.docker_image }}
           registry: artifacts.codelinaro.org/clo-420-qli-registry
+      
+      - name: Diagnose cache mount
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          echo "=== Runner: $(hostname) ==="
+          echo "=== df -hT (all filesystems, incl. network) ==="
+          df -hT
+          echo "=== Network mounts (nfs/efs) ==="
+          findmnt -t nfs,nfs4,efs,fuse 2>/dev/null || mount | grep -Ei 'efs|nfs' || echo "no nfs/efs mounts found"
+          echo "=== ls -la /efsx ==="
+          ls -la /efsx 2>&1
+          echo "=== ls -la /efsx/video ==="
+          ls -la /efsx/video 2>&1
+          echo "=== findmnt for the path ==="
+          findmnt -T /efsx/video 2>&1
+          echo "=== whoami / in container? ==="
+          id; [ -f /.dockerenv ] && echo "running inside a container" || echo "running on host"
+     
+      - name: Add swap space
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if sudo swapon --show | grep -q '/swapfile'; then
+            echo "Swap already enabled"
+          else
+            sudo fallocate -l 16G /swapfile
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
+
+          echo "=== Memory ==="
+          free -h
 
       - name: Retag Docker image
         shell: bash
@@ -204,103 +243,37 @@ jobs:
 
           docker images | grep -- "$DOCKER_IMAGE" || true
 
-      - name: Download prebuilt qcomflash artifact from S3
-        shell: bash
-        env:
-          WORKSPACE: ${{ github.workspace }}
-          MACHINE: ${{ matrix.build_matrix.machine }}
-          IMAGE_NAME: ${{ matrix.build_matrix.image_name }}
-          PREBUILT_ARTIFACT: ${{ matrix.build_matrix.prebuilt_artifact }}
-        run: |
-          set -euo pipefail
+      - name: Build image
+        uses: qualcomm-linux-stg/video-driver/.github/actions/build@trusted-workflow
+        with:
+          machine: ${{ matrix.build_matrix.machine }}
+          docker_image: ${{ inputs.docker_image }}
+          kas_file: ${{ matrix.build_matrix.kas_file }}
+          build_command: ${{ matrix.build_matrix.build_command }}
+          kas_local_conf_header: |
 
-          S3_PREFIX="s3://qli-stg-video-gh-artifacts/qualcomm-linux-stg/video-driver/nightlybuild"
 
-          deploy_dir="$WORKSPACE/build/tmp/deploy/images/$MACHINE"
-          extract_dir="$deploy_dir/prebuilt-qcomflash"
-          qcomflash_dir="$deploy_dir/${IMAGE_NAME}-${MACHINE}.rootfs.qcomflash"
-          archive_path="$WORKSPACE/$PREBUILT_ARTIFACT"
 
-          echo "Machine           : $MACHINE"
-          echo "Image name        : $IMAGE_NAME"
-          echo "Prebuilt artifact : $PREBUILT_ARTIFACT"
-          echo "S3 source         : $S3_PREFIX/$PREBUILT_ARTIFACT"
-          echo "Deploy dir        : $deploy_dir"
-          echo "Qcomflash dir     : $qcomflash_dir"
+            IMAGE_FEATURES += "enable-adbd"
+            IMAGE_INSTALL:append = " git"
 
-          rm -rf "$deploy_dir"
-          rm -f "$archive_path"
-          mkdir -p "$extract_dir"
+            HOSTTOOLS:remove = "ccache"
+            INHERIT:remove = "ccache"
 
-          echo "=== Disk before download ==="
-          df -h "$WORKSPACE" || true
+            EXTERNALSRC:pn-iris-video-dlkm = "/workspace/video-driver"
+            EXTERNALSRC_BUILD:pn-iris-video-dlkm = "/workspace/video-driver/build_iris"
+            S:pn-iris-video-dlkm = "${EXTERNALSRC}"
+            B:pn-iris-video-dlkm = "${EXTERNALSRC_BUILD}"
 
-          aws s3 cp \
-            "$S3_PREFIX/$PREBUILT_ARTIFACT" \
-            "$archive_path"
+            do_fetch:pn-iris-video-dlkm[noexec] = "1"
+            do_unpack:pn-iris-video-dlkm[noexec] = "1"
+            do_patch:pn-iris-video-dlkm[noexec] = "1"
 
-          if [ ! -s "$archive_path" ]; then
-            echo "::error::Artifact download failed or file is empty: $archive_path"
-            exit 1
-          fi
+            MAKE_TARGETS:pn-iris-video-dlkm = ""
+            EXTRA_OEMAKE:pn-iris-video-dlkm = "-C ${STAGING_KERNEL_DIR} M=${S} modules"
 
-          echo "=== Downloaded artifact ==="
-          ls -lh "$archive_path"
-
-          echo "=== Validating gzip artifact ==="
-          gzip -t "$archive_path"
-
-          echo "=== Validating tar contents ==="
-          tar -tzf "$archive_path" >/dev/null
-
-          echo "=== Extracting artifact ==="
-          tar -xzf "$archive_path" -C "$extract_dir"
-
-          echo "=== Extracted artifact structure ==="
-          find "$extract_dir" -maxdepth 4 -print | sort || true
-
-          rootfs_img="$(find "$extract_dir" -type f -name rootfs.img -print -quit)"
-
-          if [ -z "$rootfs_img" ]; then
-            echo "::error::rootfs.img not found in extracted artifact: $PREBUILT_ARTIFACT"
-            find "$extract_dir" -maxdepth 5 -print | sort || true
-            exit 1
-          fi
-
-          resolved_dir="$(dirname "$rootfs_img")"
-
-          echo "Resolved qcomflash source dir: $resolved_dir"
-
-          if [ ! -d "$resolved_dir" ]; then
-            echo "::error::Resolved qcomflash source directory not found: $resolved_dir"
-            exit 1
-          fi
-
-          rm -rf "$qcomflash_dir"
-          mkdir -p "$qcomflash_dir"
-
-          shopt -s dotglob nullglob
-          mv "$resolved_dir"/* "$qcomflash_dir"/
-          shopt -u dotglob nullglob
-
-          rm -rf "$extract_dir"
-          rm -f "$archive_path"
-
-          if [ ! -d "$qcomflash_dir" ]; then
-            echo "::error::Final qcomflash directory not found: $qcomflash_dir"
-            exit 1
-          fi
-
-          if [ ! -f "$qcomflash_dir/rootfs.img" ]; then
-            echo "::error::rootfs.img missing after qcomflash setup: $qcomflash_dir/rootfs.img"
-            exit 1
-          fi
-
-          echo "=== Final deploy image directory ==="
-          find "$deploy_dir" -maxdepth 2 -print | sort || true
-
-          echo "=== Final qcomflash contents ==="
-          ls -larth "$qcomflash_dir"
+            BB_NUMBER_THREADS = "6"
+            PARALLEL_MAKE = "-j6"
 
       - name: Download iris_test_app from S3
         shell: bash
@@ -315,7 +288,7 @@ jobs:
             "s3://qli-stg-video-gh-artifacts/qualcomm-linux-stg/video-driver/iris_test_app/" \
             "$WORKSPACE/v4l-video-test-app/build/"
 
-          echo "iris_test_app download complete"
+          echo "✅ iris_test_app download complete"
           ls -la "$WORKSPACE/v4l-video-test-app/build/"
 
       - name: Download video contents
@@ -331,55 +304,137 @@ jobs:
             "https://github.com/qualcomm-linux/qcom-linux-testkit/releases/download/IRIS-Video-Files-v1.0/video_clips_iris.tar.gz" \
             -O "$WORKSPACE/downloads/video_clips_iris.tar.gz"
 
-          wget -q \
-            "https://github.com/Manigurr/qcom-linux-testkit/releases/download/iris_video_files/input_folder.tar.gz" \
-            -O "$WORKSPACE/downloads/input_folder.tar.gz"
+          if [ ! -s "$WORKSPACE/downloads/video_clips_iris.tar.gz" ]; then
+            echo "::error::Video contents download failed or file is empty"
+            exit 1
+          fi
 
-          for file in \
-            "$WORKSPACE/downloads/video_clips_iris.tar.gz" \
-            "$WORKSPACE/downloads/input_folder.tar.gz"
-          do
-            if [ ! -s "$file" ]; then
-              echo "::error::Download failed or file is empty: $file"
-              exit 1
-            fi
-
-            echo "Validating downloaded archive: $file"
-            gzip -t "$file"
-            tar -tzf "$file" >/dev/null
-          done
-
-          echo "Video contents download complete"
-          ls -lh "$WORKSPACE/downloads"
+          echo "✅ Video contents downloaded"
+          ls -la "$WORKSPACE/downloads"
 
       - name: Inject Iris test app to rootfs
-        uses: qualcomm-linux-stg/video-driver/.github/actions/inject@kodiak_testing
+        uses: qualcomm-linux-stg/video-driver/.github/actions/inject@trusted-workflow
         with:
           docker_image: ${{ inputs.docker_image }}
           machine: ${{ matrix.build_matrix.machine }}
 
-      - name: Prepare qcomflash archive
+      - name: Check disk space after build
+        if: always()
         shell: bash
         env:
           WORKSPACE: ${{ github.workspace }}
-          MACHINE: ${{ matrix.build_matrix.machine }}
-          IMAGE_NAME: ${{ matrix.build_matrix.image_name }}
+        run: |
+          set -u
+
+          echo "========================================"
+          echo "Disk diagnostics after build"
+          echo "========================================"
+
+          echo
+          echo "=== Mounted filesystem usage ==="
+          df -hT
+
+          echo
+          echo "=== Inode usage ==="
+          df -ih
+
+          echo
+          echo "=== Memory and swap ==="
+          free -h
+          swapon --show || true
+
+          echo
+          echo "=== Workspace filesystem ==="
+          df -hT "$WORKSPACE"
+
+          echo
+          echo "=== Workspace size ==="
+          du -sh "$WORKSPACE" 2>/dev/null || true
+
+          echo
+          echo "=== Build directory size ==="
+          du -sh "$WORKSPACE/build" 2>/dev/null || true
+
+          echo
+          echo "=== Largest workspace directories ==="
+          du -x -h -d 2 "$WORKSPACE" 2>/dev/null \
+            | sort -h \
+            | tail -30 || true
+
+      - name: Print deploy directory contents
+        shell: bash
+        env:
+          WORKSPACE: ${{ github.workspace }}
+          MACHINE: '${{ matrix.build_matrix.machine }}'
         run: |
           set -euo pipefail
 
-          echo "Machine:    $MACHINE"
-          echo "Image name: $IMAGE_NAME"
+          images_dir="$WORKSPACE/build/tmp/deploy/images"
+          deploy_dir="$images_dir/$MACHINE"
+
+          echo "========================================"
+          echo "Deploy directory diagnostics"
+          echo "Workspace  : $WORKSPACE"
+          echo "Images dir : $images_dir"
+          echo "Deploy dir : $deploy_dir"
+          echo "========================================"
+
+          echo
+          echo "=== Parent images directory ==="
+          if [ -d "$images_dir" ]; then
+            find "$images_dir" \
+              -maxdepth 3 \
+              -printf '%y %p -> %l\n' | sort
+          else
+            echo "::warning::Directory does not exist: $images_dir"
+          fi
+
+          echo
+          echo "=== Machine-specific deploy directory ==="
+          if [ -d "$deploy_dir" ]; then
+            find "$deploy_dir" \
+              -maxdepth 3 \
+              -printf '%y %p -> %l\n' | sort
+          else
+            echo "::warning::Directory does not exist: $deploy_dir"
+          fi
+
+          echo
+          echo "=== qcomflash-related entries ==="
+          if [ -d "$images_dir" ]; then
+            find "$images_dir" \
+              \( -name '*.qcomflash' -o -name '*qcomflash*' -o -name 'rootfs.img' \) \
+              -printf '%y %p -> %l\n' | sort || true
+          fi
+
+      - name: Prepare compressed build archive
+        shell: bash
+        env:
+          WORKSPACE: ${{ github.workspace }}
+          MACHINE: '${{ matrix.build_matrix.machine }}'
+          IMAGE_NAME: '${{ matrix.build_matrix.image_name }}'
+        run: |
+          set -euo pipefail
 
           deploy_dir="$WORKSPACE/build/tmp/deploy/images/$MACHINE"
-          qcomflash_path="$deploy_dir/${IMAGE_NAME}-${MACHINE}.rootfs.qcomflash"
+          symlink_path="$deploy_dir/${IMAGE_NAME}-${MACHINE}.rootfs.qcomflash"
+          archive_path="$WORKSPACE/${MACHINE}_build.tar.gz"
+          manifest_path="$WORKSPACE/${MACHINE}_archive_manifest.txt"
+          validation_dir="$WORKSPACE/archive-validation"
 
-          if [ ! -e "$qcomflash_path" ]; then
-            echo "::error::qcomflash path not found: $qcomflash_path"
-            find "$deploy_dir" -maxdepth 3 -print | sort || true
+          echo "Machine:    $MACHINE"
+          echo "Image name: $IMAGE_NAME"
+          echo "Deploy dir: $deploy_dir"
+          echo "qcomflash:  $symlink_path"
+          echo "Archive:    $archive_path"
+
+          if [ ! -L "$symlink_path" ]; then
+            echo "::error::qcomflash symlink not found: $symlink_path"
+            find "$deploy_dir" -maxdepth 3 -printf '%y %p -> %l\n' | sort || true
             exit 1
           fi
 
-          resolved_dir="$(readlink -f "$qcomflash_path")"
+          resolved_dir="$(readlink -f "$symlink_path")"
 
           if [ ! -d "$resolved_dir" ]; then
             echo "::error::Resolved qcomflash directory not found: $resolved_dir"
@@ -387,99 +442,23 @@ jobs:
           fi
 
           if [ ! -f "$resolved_dir/rootfs.img" ]; then
-            echo "::error::rootfs.img not found in: $resolved_dir"
-            find "$resolved_dir" -maxdepth 2 -print | sort || true
+            echo "::error::rootfs.img not found: $resolved_dir/rootfs.img"
+            find "$resolved_dir" -maxdepth 2 -printf '%y %p -> %l\n' | sort || true
             exit 1
           fi
 
-          echo "=== [DIAG] Disk usage BEFORE cleanup ==="
-          df -h
-
-          echo "=== [DIAG] Top disk consumers in WORKSPACE ==="
-          du -sh "$WORKSPACE"/*/ 2>/dev/null | sort -rh | head -20 || true
-
-          echo "=== [DIAG] rootfs.img size ==="
-          ls -lh "$resolved_dir/rootfs.img"
-          du -sh "$resolved_dir/rootfs.img"
-
-          echo "=== [DIAG] Full qcomflash directory size ==="
-          du -sh "$resolved_dir"
-
-          staging_dir="$WORKSPACE/qcomflash-staging"
-
-          echo "=== Moving qcomflash directory out of build/tmp ==="
-          rm -rf "$staging_dir"
-          mv "$resolved_dir" "$staging_dir"
-
-          echo "=== Confirming staging directory ==="
-          ls -lh "$staging_dir/rootfs.img"
-          du -sh "$staging_dir"
-
-          echo "=== Freeing disk before packaging ==="
-
-          echo "Removing build/tmp ..."
-          rm -rf "$WORKSPACE/build/tmp" || true
-
-          echo "Removing downloads ..."
-          rm -rf "$WORKSPACE/downloads" || true
-
-          echo "Removing iris_test_app build ..."
-          rm -rf "$WORKSPACE/v4l-video-test-app/build" || true
-
-          echo "=== [DIAG] Disk usage AFTER cleanup ==="
-          df -h
-
-          echo "=== [DIAG] Available space on WORKSPACE partition ==="
-          df -h "$WORKSPACE" | awk 'NR==2 {
-            print "Total : " $2
-            print "Used  : " $3
-            print "Free  : " $4
-            print "Use%  : " $5
-          }'
-
-          echo "=== qcomflash contents before packaging ==="
-          ls -larth "$staging_dir"
-
-      - name: Prepare compressed build archive
-        shell: bash
-        env:
-          WORKSPACE: ${{ github.workspace }}
-          MACHINE: ${{ matrix.build_matrix.machine }}
-          IMAGE_NAME: ${{ matrix.build_matrix.image_name }}
-        run: |
-          set -euo pipefail
-
-          staging_dir="$WORKSPACE/qcomflash-staging"
-          archive_path="$WORKSPACE/${MACHINE}_build.tar.gz"
-          manifest_path="$WORKSPACE/${MACHINE}_archive_manifest.txt"
-          validation_dir="$WORKSPACE/archive-validation"
-
-          echo "Machine:    $MACHINE"
-          echo "Image name: $IMAGE_NAME"
-          echo "Staging:    $staging_dir"
-          echo "Archive:    $archive_path"
-
-          if [ ! -d "$staging_dir" ]; then
-            echo "::error::qcomflash staging directory not found: $staging_dir"
-            exit 1
-          fi
-
-          if [ ! -f "$staging_dir/rootfs.img" ]; then
-            echo "::error::rootfs.img not found: $staging_dir/rootfs.img"
-            find "$staging_dir" -maxdepth 2 -printf '%y %p -> %l\n' | sort || true
-            exit 1
-          fi
+          echo "Resolved qcomflash directory: $resolved_dir"
 
           echo
           echo "=== qcomflash contents ==="
-          find "$staging_dir" \
+          find "$resolved_dir" \
             -maxdepth 2 \
             -printf '%y %p -> %l\n' | sort
 
           echo
           echo "=== qcomflash size ==="
-          du -sh "$staging_dir"
-          du -sh "$staging_dir/rootfs.img"
+          du -sh "$resolved_dir"
+          du -sh "$resolved_dir/rootfs.img"
 
           echo
           echo "=== Complete filesystem usage before archive ==="
@@ -497,11 +476,15 @@ jobs:
           echo "=== Workspace usage before archive ==="
           du -sh "$WORKSPACE" 2>/dev/null || true
 
-          source_size_bytes="$(du -sb "$staging_dir" | awk '{print $1}')"
+          echo
+          echo "=== Build usage before archive ==="
+          du -sh "$WORKSPACE/build" 2>/dev/null || true
+
+          source_size_bytes="$(du -sb "$resolved_dir" | awk '{print $1}')"
           available_bytes="$(df -B1 --output=avail "$WORKSPACE" | tail -1 | tr -d '[:space:]')"
 
           # The source qcomflash directory remains on disk while the archive
-          # is created. Reserve one GiB as a safety margin.
+          # is created. Reserve space for the archive and a safety margin.
           safety_margin_bytes=$((1024 * 1024 * 1024))
           required_bytes=$((source_size_bytes + safety_margin_bytes))
 
@@ -535,7 +518,7 @@ jobs:
             exit 1
           fi
 
-          echo "Sufficient disk space is available for archive creation"
+          echo "✅ Sufficient disk space is available for archive creation"
 
           rm -f "$archive_path" "$manifest_path"
           rm -rf "$validation_dir"
@@ -556,13 +539,13 @@ jobs:
 
             tar -I "pigz -p $pigz_threads -1" \
               -cf "$archive_path" \
-              -C "$staging_dir" \
+              -C "$resolved_dir" \
               . || archive_status=$?
           else
             echo "pigz is not available; using gzip"
 
             tar -czf "$archive_path" \
-              -C "$staging_dir" \
+              -C "$resolved_dir" \
               . || archive_status=$?
           fi
 
@@ -610,7 +593,7 @@ jobs:
             exit 1
           fi
 
-          echo "Gzip stream is valid"
+          echo "✅ Gzip stream is valid"
 
           echo
           echo "=== Generating archive manifest ==="
@@ -630,19 +613,19 @@ jobs:
             exit 1
           fi
 
-          echo "rootfs.img confirmed inside compressed archive"
+          echo "✅ rootfs.img confirmed inside compressed archive"
 
           # contents.xml is optional because it is not generated for every
           # machine. If it exists, verify that it is present in the archive.
-          if [ -f "$staging_dir/contents.xml" ]; then
+          if [ -f "$resolved_dir/contents.xml" ]; then
             if grep -Fxq './contents.xml' "$manifest_path"; then
-              echo "contents.xml confirmed inside compressed archive"
+              echo "✅ contents.xml confirmed inside compressed archive"
             else
               echo "::error::contents.xml exists in the source qcomflash directory but is missing from the archive"
               exit 1
             fi
           else
-            echo "contents.xml is not present for machine: $MACHINE"
+            echo "ℹ️ contents.xml is not present for machine: $MACHINE"
             echo "Continuing because contents.xml is optional for this image layout"
           fi
 
@@ -666,7 +649,7 @@ jobs:
             exit 1
           fi
 
-          source_rootfs_size="$(stat -c '%s' "$staging_dir/rootfs.img")"
+          source_rootfs_size="$(stat -c '%s' "$resolved_dir/rootfs.img")"
           extracted_rootfs_size="$(stat -c '%s' "$extracted_rootfs")"
 
           echo "Original rootfs.img size : $source_rootfs_size bytes"
@@ -680,7 +663,7 @@ jobs:
 
           rm -rf "$validation_dir"
 
-          echo "rootfs.img extraction and size validation passed"
+          echo "✅ rootfs.img extraction and size validation passed"
 
           echo
           echo "=== Final archive details ==="
@@ -698,24 +681,23 @@ jobs:
           echo "=== Single S3 upload file list ==="
           cat "$WORKSPACE/artifacts/file_list.txt"
 
-      - name: Upload artifacts to S3
-        uses: qualcomm-linux-stg/video-driver/.github/actions/aws_s3_helper@kodiak_testing
+      - name: Upload single build archive to S3
+        uses: qualcomm-linux-stg/video-driver/.github/actions/aws_s3_helper@video.qclinux.main
         with:
           s3_bucket: qli-stg-video-gh-artifacts
           local_file: ${{ github.workspace }}/artifacts/file_list.txt
           mode: multi-upload
           upload_location: ${{ github.repository_owner }}/${{ github.event.repository.name }}/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.build_matrix.machine }}
 
-      - name: Upload machine-specific pre-signed URLs
+      - name: Upload machine-specific direct URLs
         uses: actions/upload-artifact@v4
         with:
-          name: presigned-urls-${{ matrix.build_matrix.machine }}
-          path: ${{ github.workspace }}/presigned_urls.json
+          name: direct-urls-${{ matrix.build_matrix.machine }}
+          path: ${{ github.workspace }}/direct_urls.json
           retention-days: 7
-          if-no-files-found: error
 
-      - name: Upload compressed build archive
-        uses: actions/upload-artifact@v4
+      - name: Upload single build archive as workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: build-${{ matrix.build_matrix.machine }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ github.workspace }}/${{ matrix.build_matrix.machine }}_build.tar.gz
@@ -731,12 +713,11 @@ jobs:
         run: |
           set -euo pipefail
 
+          rm -rf "$WORKSPACE/classes" || true
           rm -rf "$WORKSPACE/artifacts" || true
           rm -rf "$WORKSPACE/build" || true
           rm -rf "$WORKSPACE/downloads" || true
           rm -rf "$WORKSPACE/archive-validation" || true
-          rm -rf "$WORKSPACE/v4l-video-test-app/build" || true
-          rm -rf "$WORKSPACE/qcomflash-staging" || true
           rm -f "$WORKSPACE/"*_build.tar || true
           rm -f "$WORKSPACE/"*_build.tar.gz || true
           rm -f "$WORKSPACE/"*_archive_manifest.txt || true
@@ -746,11 +727,12 @@ jobs:
         if: always()
         shell: bash
         env:
-          MACHINE: ${{ matrix.build_matrix.machine }}
+          MACHINE: '${{ matrix.build_matrix.machine }}'
+          BUILD_COMMAND: '${{ matrix.build_matrix.build_command }}'
+          IMAGE_NAME: '${{ matrix.build_matrix.image_name }}'
           COMMIT_SHA: ${{ inputs.commit_sha }}
           EVENT_NAME: ${{ github.event_name }}
           JOB_STATUS: ${{ job.status }}
-          PREBUILT_ARTIFACT: ${{ matrix.build_matrix.prebuilt_artifact }}
         run: |
           set -u
 
@@ -765,10 +747,11 @@ jobs:
             echo
             echo "$summary for $MACHINE"
             echo
+            echo "**Machine:** \`$MACHINE\`"
+            echo "**Image:** \`$IMAGE_NAME\`"
+            echo "**Build command:** \`$BUILD_COMMAND\`"
             echo "**Event:** \`$EVENT_NAME\`"
             echo "**Commit:** \`$COMMIT_SHA\`"
-            echo "**Machine:** \`$MACHINE\`"
-            echo "**Prebuilt artifact:** \`$PREBUILT_ARTIFACT\`"
             echo
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
