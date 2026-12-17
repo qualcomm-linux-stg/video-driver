@@ -75,13 +75,6 @@
     "build_command": "bitbake qcom-multimedia-proprietary-image",
     "image_name": "qcom-multimedia-proprietary-image"
   },
-  "linux-yocto-6.18": {
-    "machine": "qcom-armv8a",
-    "kas_file": "../meta-qcom/ci/ci.yml:../meta-qcom/ci/qcom-armv8a.yml:../meta-qcom/ci/qcom-distro.yml",
-    "extra_packages": "ccache",
-    "build_command": "bitbake qcom-multimedia-proprietary-image",
-    "image_name": "qcom-multimedia-proprietary-image"
-  },
   "qcs9100-ride-sx-linux-qcom-6.18": {
     "machine": "qcs9100-ride-sx",
     "kas_file": "../meta-qcom/ci/qcs9100-ride-sx.yml:../meta-qcom/ci/linux-qcom-6.18.yml:../meta-qcom/ci/qcom-distro.yml",
